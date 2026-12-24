@@ -1,157 +1,110 @@
 # IoT StressBed
 
-Testbed de Iniciação Científica para avaliação empírica de vulnerabilidades do
-protocolo **MQTT** operando sem segurança (porta 1883, sem TLS/autenticação),
-comparado lado a lado com **MQTTS** (mTLS + autenticação) como grupo de
-controle científico, sob a mesma topologia e carga.
+**English** · [Português](README.pt-BR.md)
 
-## Objetivo
+An undergraduate research testbed that compares two ways of running an MQTT broker: **open MQTT** (port 1883, no encryption and no authentication) and **MQTTS with mTLS** (port 8883, where clients need a certificate and a password). Both brokers run side by side, with the same load and the same resource limits, and receive the same attacks.
 
-A plataforma existe para demonstrar, com dados reproduzíveis, o que acontece
-quando um broker MQTT é exposto sem segurança de transporte. Ela é
-simultaneamente a ferramenta que executa/audita os experimentos e a prova
-viva de uma das vulnerabilidades em estudo (o próprio módulo de captura atua
-como um subscriber malicioso, assinando `#` e auditando toda a telemetria em
-tempo real).
+It measures three things: whether an outsider can read the messages, whether an outsider can publish forged sensor readings, and how the broker holds up under denial-of-service attacks.
 
-O estudo é dividido em duas trilhas independentes:
+## Results so far
 
-- **Track A — Confidencialidade & Integridade**: eavesdropping (o módulo
-  `capture` do backend intercepta toda a telemetria sem autorização) e
-  injeção/spoofing (um script Python publica leituras forjadas no tópico do
-  sensor legítimo, indistinguíveis no broker plain).
-- **Track B — Disponibilidade (DoS)**: connection flood, message flood e
-  payload malformado/gigante, disparados por um container `attacker` isolado
-  por cgroups, medindo degradação, crash e recuperação do broker.
+| Test | Open MQTT | MQTTS with mTLS | Source |
+|---|---|---|---|
+| Injection of forged readings, without credentials | accepted: 100% of the connections | rejected | [PR #34](https://github.com/victor-lis-bronzo/iot-stressbed/pull/34) |
+| Connection flood, 50 connections | 50 of 50 established | not recorded | [PR #34](https://github.com/victor-lis-bronzo/iot-stressbed/pull/34) |
 
-Cada trilha é executada contra o broker **plain** (alvo) e repetida contra o
-broker **secure** (mTLS + auth) como controle, permitindo comparar o
-delta de proteção que o TLS/autenticação oferece.
+| Interception: a subscriber without credentials on the open broker | Sent | Captured and stored |
+|---|---|---|
+| Burst | 1,000 | 1,000 |
+| Message flood, 467 msg/s | 4,671 | 4,671 |
+| Message flood, 3,074 msg/s | 30,740 | 30,740 |
 
-## Arquitetura
+The second table comes from [ADR-0011](docs/adr/0011-nanosecond-telemetry-timestamps.en.md), which also explains a bug that used to hide up to 72% of the messages under load.
 
-```
-                         ┌────────────────────┐
-   ESP32 (firmware) ───▶ │  mosquitto-plain    │◀──── attacker (Track A/B)
-   (publisher legítimo)  │  1883, sem TLS/auth │      (Python + Paho, cgroups)
-                         └─────────┬───────────┘
-                                   │
-                         ┌─────────┴───────────┐
-                         │  mosquitto-secure    │
-                         │  8883, mTLS + auth   │
-                         └─────────┬───────────┘
-                                   │ (subscribe "#")
-                         ┌─────────▼───────────┐
-                         │   nestjs-api          │── auth / sensors / capture
-                         │   (capture, realtime, │── experiments / metrics
-                         │    experiments, ...)  │── WebSocket (realtime)
-                         └───┬───────────┬───────┘
-                             │           │
-                    ┌────────▼──┐   ┌────▼─────────┐
-                    │ postgres   │   │ influxdb      │◀── telegraf (métricas
-                    │ (estado)   │   │ (série tempo.) │    de container, canal
-                    └────────────┘   └────┬──────────┘    independente do API)
-                                          │
-                                    ┌─────▼──────┐
-                                    │  grafana    │
-                                    └─────┬──────┘
-                                          │
-                                    ┌─────▼──────┐
-                                    │ nextjs-web  │── dashboard / console de
-                                    │ (frontend)  │   ataque / histórico
-                                    └────────────┘
+These are single runs made to validate the platform, not the final analysis. The comparison of the availability attacks and the packet entropy measurement ([protocol](docs/experiment-protocol.md), in Portuguese) have no recorded results yet.
+
+## The experiments
+
+- **Track A, confidentiality and integrity.** Eavesdropping: the `capture` module of the API subscribes to `#` like a malicious client would, and records everything it can read. Injection: a Python script publishes forged readings to the topic of the legitimate sensor.
+- **Track B, availability.** Connection flood, message flood, and malformed or giant payloads, sent from an isolated `attacker` container.
+
+Each attack runs against the open broker and then against the secure one, which is the control group.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    S["mock-sensor<br>(simulated telemetry)"] --> P & E
+    X["attacker<br>(Python + Paho)"] --> P & E
+    P["mosquitto-plain<br>1883, open"] --> A
+    E["mosquitto-secure<br>8883, mTLS + password"] --> A
+    A["API (NestJS)<br>capture, experiments, metrics"] --> PG[(PostgreSQL)]
+    A --> I[(InfluxDB)]
+    T[Telegraf] -- broker CPU, memory, network --> I
+    I --> G[Grafana]
+    A <--> W["Web (Next.js)<br>live view, attack console"]
 ```
 
-Todos os serviços rodam em rede Docker isolada (`stressbed-net`), com
-limites de CPU/memória/PIDs via cgroups aplicados aos brokers e ao container
-atacante — garantindo que a stack de observação (Postgres/InfluxDB/Grafana/
-Telegraf/API/Web) não trave junto com o broker sob ataque.
+- Broker metrics are collected by Telegraf, on a path independent from the API, so a broken API does not hide a broken broker.
+- CPU, memory and process limits keep the attacked broker from taking the measuring tools down with it.
+- **Telemetry is simulated.** The `mock-sensor` service publishes it. Firmware for a physical ESP32 is future work, and `firmware/` has no code yet.
 
-## Stack tecnológica
+Main decisions, in English: [ADR-0007, mTLS on the secure broker](docs/adr/0007-mtls-on-secure-broker.en.md) and [ADR-0011, nanosecond timestamps](docs/adr/0011-nanosecond-telemetry-timestamps.en.md). The [other ADRs](docs/adr) and guides are in Portuguese.
 
-| Camada | Tecnologias |
+## Stack
+
+| Layer | Technology |
 |---|---|
-| Backend | NestJS 10 + TypeScript, `mqtt` (cliente MQTT), TypeORM, JWT/bcrypt, Socket.IO |
-| Frontend | Next.js 16 + React 19, Auth.js v5, React Query, Tailwind 4 |
-| Ataque/carga | Python + `paho-mqtt`, `pytest` (testes unitários e de integração) |
-| Broker | Eclipse Mosquitto 2.0.20 (instâncias plain e secure) |
-| Observabilidade | InfluxDB 2.7, Grafana 11.6, Telegraf 1.34 |
-| Estado de aplicação | PostgreSQL 16 |
-| Firmware | ESP32 (publisher legítimo de telemetria) |
-| Orquestração | Docker Compose (bootstrap único) |
+| API | NestJS 10, TypeORM, MQTT.js, Socket.IO, JWT |
+| Web | Next.js 16, React 19, Auth.js v5, React Query, Tailwind 4 |
+| Attacks | Python, `paho-mqtt`, `pytest` |
+| Brokers | Eclipse Mosquitto 2.0.20 |
+| Observability | InfluxDB 2.7, Telegraf 1.34, Grafana 11.6 |
+| Application state | PostgreSQL 16 |
 
-## Como subir o ambiente
+## Running it
+
+You only need Docker with Compose.
 
 ```bash
-cp .env.example .env   # opcional — defaults de laboratório já funcionam
-docker compose up
+docker compose up                                        # everything, certificates included
+docker compose --profile dev-tools up -d mock-sensor     # simulated telemetry
 ```
 
-Um único `docker compose up` sobe toda a topologia, incluindo geração
-automática de certificados mTLS. No laboratório, `docker compose up` apenas
-**baixa** as imagens prontas do Docker Hub (`devvictorlis/stressbed-*`), sem buildar;
-para atualizar, `docker compose pull`. Para buildar localmente, `docker compose up --build`
-(ver [ADR-0009](docs/adr/0009-prebuilt-images-registry.md)). Principais portas expostas:
+This downloads prebuilt images. Use `docker compose up --build` to build from the code. No `.env` is needed; copy `.env.example` only to change the defaults.
 
-- `1883` — Mosquitto plain (MQTT, sem TLS)
-- `8883` — Mosquitto secure (MQTTS, mTLS)
-- `3000` — API (NestJS)
-- `3001` — Grafana
-- `3002` — Web (dashboard/console de ataque)
+| Port | Service |
+|---|---|
+| 1883 | Open broker |
+| 8883 | Secure broker |
+| 3000 | API |
+| 3001 | Grafana |
+| 3002 | Web |
 
-O serviço `mock-sensor` (perfil `dev-tools`, opt-in) simula telemetria de
-desenvolvimento no lugar do ESP32 físico.
+Run an attack from the web console, or from the terminal as the guides show: [getting started](docs/getting-started.md), [Track A](docs/track-a-guide.md), [Track B](docs/track-b-guide.md).
 
-## Estrutura de diretórios
+## Status
 
-```
-iot-stressbed/
-├── apps/
-│   ├── api/        # Backend NestJS (auth, sensors, capture, experiments, metrics, realtime)
-│   └── web/         # Frontend Next.js (dashboard, console de ataque, login)
-├── attacker/        # Scripts Python/Paho de injeção (Track A) e DoS (Track B)
-├── docs/            # ADRs, specs funcionais, protocolo de experimentos, backlog por fase
-├── firmware/
-│   └── esp32/sensor/ # Firmware do publisher legítimo
-├── infra/           # Configs de Mosquitto, Grafana, InfluxDB, Telegraf
-├── scripts/          # gen-certs, run-experiment, capture-pcap, mock-sensor
-└── docker-compose.yml
-```
-
-## Métricas e observabilidade
-
-- **Grafana**: dashboard `broker-metrics` (CPU%, memória, rede, status/restart
-  do container), recortado pelo intervalo de tempo da run ([[ADR-0013]]). O console de
-  ataque do frontend linka diretamente para o painel na janela de tempo do run.
-- **InfluxDB**: measurements `telemetry` (dados de domínio do sensor),
-  `broker_metrics` (saúde do broker/host, escrito pelo Telegraf,
-  independente do backend) e `capture_meta` (eventos de falha/reconexão).
-- **Dashboard ao vivo**: telemetria plain vs secure lado a lado via
-  WebSocket, com meta de latência p95 < 1s.
-
-## Status do projeto (fases)
-
-| Fase | Escopo | Status |
+| Phase | Scope | Status |
 |---|---|---|
-| 0.5 | Fundação de infra (TLS, brokers, observabilidade, isolamento de recursos) | Concluída |
-| 1 | Baseline (backend, firmware, dashboard ao vivo) | Concluída |
-| 2 | Track A — interceptação e injeção | Concluída |
-| 3 | Auditoria/instrumentação (Telegraf + Grafana) | Concluída |
-| 4 | Track B — DoS (flood, console de ataque) | Praticamente concluída |
-| 5 | Análise dos dados agregados (sem redação de artigo, feita fora do repo) | Em andamento |
+| 0.5 | Infrastructure: TLS, brokers, observability, resource isolation | Done |
+| 1 | Baseline: API, simulated publisher, live dashboard | Done |
+| 2 | Track A: interception and injection | Done |
+| 3 | Instrumentation: Telegraf and Grafana | Done |
+| 4 | Track B: denial of service and attack console | Almost done |
+| 5 | Data analysis | In progress |
+| – | ESP32 firmware | Future work |
 
-## Desenvolvimento assistido por IA
+## Out of scope
 
-Este projeto foi construído inteiramente sob **desenvolvimento orientado por
-IA** ("AI-native development"): a modelagem, arquitetura e implementação
-foram conduzidas em conjunto com o **Claude** (Anthropic) e a **Antigravity
-IDE**, com o autor atuando como orquestrador — definindo objetivos,
-validando decisões arquiteturais e revisando cada etapa do trabalho.
+- This is not a production IoT platform.
+- It does not attack third-party brokers. Everything runs on a local Docker network.
+- It covers no other IoT protocols, such as CoAP or AMQP.
 
-## Não-objetivos
+## AI-assisted development
 
-- Não é uma plataforma IoT de produção.
-- Não ataca brokers de terceiros — toda a topologia roda isolada em rede
-  Docker local.
-- Não implementa criptografia própria (usa TLS/mTLS padrão do Mosquitto).
-- Não cobre outros protocolos IoT (CoAP, AMQP, etc).
+The project was built with AI-native development: modeling, architecture and implementation were done together with Claude (Anthropic) and the Antigravity IDE. The author set the goals, validated the architecture decisions and reviewed each step.
+
+## License
+
+[MIT](LICENSE)
