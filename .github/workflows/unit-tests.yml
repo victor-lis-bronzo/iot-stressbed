@@ -1,0 +1,41 @@
+name: Unit tests
+
+# Testes unitários (Jest) da api e do web (issue #44). O smoke test sobe a stack
+# e não executa estes testes. Os testes de integração da api, que precisam dos
+# brokers e do InfluxDB no ar, ficam de fora (`npm run test:integration`).
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      # Uma falha na api não esconde o resultado do web, e vice-versa.
+      fail-fast: false
+      matrix:
+        app: [api, web]
+    defaults:
+      run:
+        working-directory: apps/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          # Mesma versão das imagens (apps/*/Dockerfile).
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/${{ matrix.app }}/package-lock.json
+
+      - run: npm ci
+
+      - run: npm test

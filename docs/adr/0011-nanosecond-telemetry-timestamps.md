@@ -1,5 +1,7 @@
 # ADR-0011: telemetria gravada com timestamp em nanossegundos monotônicos
 
+[English version](0011-nanosecond-telemetry-timestamps.en.md)
+
 ## Status
 Aceito.
 

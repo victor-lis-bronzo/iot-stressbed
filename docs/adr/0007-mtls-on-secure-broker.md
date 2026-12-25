@@ -1,5 +1,7 @@
 # ADR-0007: mTLS (certificado de cliente) no broker secure
 
+[English version](0007-mtls-on-secure-broker.en.md)
+
 ## Status
 Aceito.
 
